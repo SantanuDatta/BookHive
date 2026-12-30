@@ -1,10 +1,14 @@
-name: Laravel Tests
+name: Laravel CI and Hostinger
 
 on:
   push:
     branches:
       - main
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   ci:
@@ -14,7 +18,7 @@ jobs:
     strategy:
       fail-fast: true
       matrix:
-        php: ['8.4']
+        php: ['8.4', '8.5']
         node: ['22']
 
     steps:
@@ -64,3 +68,187 @@ jobs:
 
       - name: Run test suite
         run: php artisan test --compact
+
+  package:
+    name: Package release
+    needs: ci
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.5'
+          extensions: exif, intl, pdo_sqlite, zip
+          tools: composer:v2
+          coverage: none
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Build frontend
+        run: |
+          npm ci
+          npm run build
+
+      - name: Build demo database
+        env:
+          DB_CONNECTION: sqlite
+          DB_DATABASE: ${{ runner.temp }}/demo.sqlite
+          QUEUE_CONNECTION: sync
+        run: |
+          cp .env.example .env
+          composer install --prefer-dist --no-interaction --no-progress
+          php artisan key:generate --force --no-interaction
+          touch "$DB_DATABASE"
+          php artisan migrate --seed --force --no-interaction
+
+      - name: Package clean production files
+        run: |
+          stage="$RUNNER_TEMP/site"
+          mkdir "$stage"
+          git archive HEAD .env.example app artisan bootstrap composer.json composer.lock config database public resources routes | tar -x -C "$stage"
+          cp -R public/build "$stage/public/"
+          cp "$RUNNER_TEMP/demo.sqlite" "$stage/database/demo.sqlite"
+          cd "$stage"
+          composer install --no-dev --no-scripts --prefer-dist --no-interaction --no-progress --optimize-autoloader
+          tar -czf "$RUNNER_TEMP/site.tar.gz" .
+
+      - name: Upload release
+        uses: actions/upload-artifact@v4
+        with:
+          name: site
+          path: ${{ runner.temp }}/site.tar.gz
+          retention-days: 1
+
+  deploy:
+    name: Deploy to bookhive.mossbyteagency.com
+    needs: package
+    if: vars.HOSTINGER_DEPLOY_ENABLED == 'true'
+    environment: production
+    concurrency: bookhive-production
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Download release
+        uses: actions/download-artifact@v4
+        with:
+          name: site
+
+      - name: Publish through SSH
+        env:
+          SSH_USER: ${{ secrets.HOSTINGER_USER }}
+          SSH_KEY: ${{ secrets.HOSTINGER_SSH_KEY }}
+          SSH_PORT: ${{ secrets.HOSTINGER_PORT }}
+          KNOWN_HOSTS: ${{ secrets.HOSTINGER_KNOWN_HOSTS }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$SSH_USER" =~ ^[a-zA-Z0-9_]+$ && "$SSH_PORT" =~ ^[0-9]+$ ]]
+          umask 077
+          key=$(mktemp)
+          hosts=$(mktemp)
+          trap 'rm -f "$key" "$hosts"' EXIT
+          printf '%s\n' "$SSH_KEY" > "$key"
+          printf '%s\n' "$KNOWN_HOSTS" > "$hosts"
+          target="$SSH_USER@145.223.77.5"
+          opts=(-i "$key" -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$hosts")
+          release="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          scp "${opts[@]}" -P "$SSH_PORT" site.tar.gz "$target:bookhive-$release.tar.gz"
+          ssh "${opts[@]}" -p "$SSH_PORT" "$target" bash -se -- "$release" <<'REMOTE'
+          set -euo pipefail
+          root="$HOME/domains/bookhive.mossbyteagency.com"
+          archive="$HOME/bookhive-$1.tar.gz"
+          next="$root/.public-$1"
+          # Hostinger serves the subdomain from this folder inside the main site.
+          served="$HOME/domains/mossbyteagency.com/public_html/bookhive"
+          trap 'rm -f "$archive" "$next"' EXIT
+          test -d "$(dirname "$served")"
+          if [[ -e "$served" && ! -L "$served" ]] && ! rmdir "$served"; then
+            echo "::error::$served contains files. Review and move them before deploying."
+            exit 1
+          fi
+          mkdir -p "$root"
+          chmod 755 "$root"
+          cd "$root"
+          umask 077
+          export PATH="/opt/alt/php85/usr/bin:$PATH"
+          php -r 'exit(PHP_MAJOR_VERSION === 8 && PHP_MINOR_VERSION === 5 ? 0 : 1);'
+          mkdir -p releases shared/database shared/storage/{app/public,framework/{cache/data,sessions,views},logs}
+          # LiteSpeed needs traversal through the parents, without directory listings.
+          chmod 711 shared shared/storage shared/storage/app shared/storage/app/public
+          mkdir "releases/$1"
+          cd "releases/$1"
+          tar -xzf "$archive"
+          if [[ ! -e "$root/shared/.env" ]]; then
+            # No queue worker runs on shared hosting, so jobs must run immediately.
+            grep -Ev '^(# )?DB_DATABASE=|^(QUEUE_CONNECTION|SESSION_SECURE_COOKIE)=' .env.example > "$root/shared/.env.new"
+            printf '%s\n' "DB_DATABASE=$root/shared/database/database.sqlite" 'QUEUE_CONNECTION=sync' 'SESSION_SECURE_COOKIE=true' >> "$root/shared/.env.new"
+            app_key=$(php -r 'echo "base64:".base64_encode(random_bytes(32));')
+            sed -i "s|^APP_KEY=.*|APP_KEY=$app_key|" "$root/shared/.env.new"
+            mv "$root/shared/.env.new" "$root/shared/.env"
+          fi
+          chmod 600 "$root/shared/.env"
+          grep -qx 'APP_ENV=production' "$root/shared/.env"
+          grep -qx 'APP_DEBUG=false' "$root/shared/.env"
+          grep -Eq '^APP_KEY=base64:.+' "$root/shared/.env"
+          # A database inside the release would be lost on the next deployment.
+          if grep -qx 'DB_CONNECTION=sqlite' "$root/shared/.env"; then
+            grep -qxF "DB_DATABASE=$root/shared/database/database.sqlite" "$root/shared/.env"
+            if [[ ! -s "$root/shared/database/database.sqlite" ]]; then
+              # First deployment only: later releases must keep the live data.
+              cp database/demo.sqlite "$root/shared/database/database.sqlite"
+              mkdir -p "$root/shared/storage/app/public/sites"
+              cp public/images/BookHive.png "$root/shared/storage/app/public/sites/BookHive.png"
+            fi
+          fi
+          ln -s "$root/shared/.env" .env
+          ln -s "$root/shared/storage" storage
+          php artisan package:discover
+          php artisan filament:assets
+          php artisan storage:link --no-interaction
+          test -L public/storage
+          test public/storage -ef "$root/shared/storage/app/public"
+          php artisan migrate --force --no-interaction
+          chmod 711 "$root/releases" "$PWD"
+          chmod -R a+rX public "$root/shared/storage/app/public"
+          ln -s "$PWD/public" "$next"
+          if [[ -e "$root/public_html" && ! -L "$root/public_html" ]]; then
+            # First deployment: keep whatever Hostinger or anyone else put there.
+            mv -T "$root/public_html" "$root/public_html.before-$1"
+          fi
+          mv -Tf "$next" "$root/public_html"
+          if [[ ! -L "$served" ]]; then
+            ln -s "$root/public_html" "$served"
+          fi
+          REMOTE
+          # Check a fresh upload through LiteSpeed, independently of Laravel's /up route.
+          probe="deploy-check-$release.txt"
+          uploads="domains/bookhive.mossbyteagency.com/shared/storage/app/public"
+          remote=(ssh "${opts[@]}" -p "$SSH_PORT" "$target")
+          "${remote[@]}" "set -Ce; cd '$uploads'; printf '%s' '$release' > '$probe'; chmod 644 '$probe'"
+          cleanup() {
+            "${remote[@]}" "rm -f '$uploads/$probe'" || echo "::warning::Could not remove $probe"
+            rm -f "$key" "$hosts"
+          }
+          trap cleanup EXIT
+          check=(curl --fail --silent --show-error --retry 3 --max-time 20 --resolve bookhive.mossbyteagency.com:443:145.223.77.5)
+          for path in up "" admin/login staff/login; do
+            "${check[@]}" --output /dev/null --write-out '%{http_code}' "https://bookhive.mossbyteagency.com/$path" | grep -qx 200
+          done
+          response=$("${check[@]}" "https://bookhive.mossbyteagency.com/storage/$probe")
+          if [[ "$response" != "$release" ]]; then
+            echo "::error::Public storage did not return the expected deployment check."
+            exit 1
+          fi
