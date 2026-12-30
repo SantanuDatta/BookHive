@@ -159,14 +159,30 @@ jobs:
           umask 077
           key=$(mktemp)
           hosts=$(mktemp)
-          trap 'rm -f "$key" "$hosts"' EXIT
+          connected=$(mktemp)
+          trap 'rm -f "$key" "$hosts" "$connected"' EXIT
           printf '%s\n' "$SSH_KEY" > "$key"
           printf '%s\n' "$KNOWN_HOSTS" > "$hosts"
           target="$SSH_USER@145.223.77.5"
-          opts=(-i "$key" -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$hosts")
+          opts=(-i "$key" -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$hosts" -o ConnectTimeout=20)
+          # Marks an open session, so a release that already started is never run twice.
+          opts+=(-o PermitLocalCommand=yes -o LocalCommand="touch $connected")
+          connect() {
+            local attempt status
+            for attempt in 1 2 3 4; do
+              rm -f "$connected"
+              status=0
+              "$@" || status=$?
+              if [[ $status -ne 255 || -e "$connected" || $attempt -eq 4 ]]; then
+                return "$status"
+              fi
+              echo "::warning::Could not connect to Hostinger (attempt $attempt of 4). Retrying in 15 seconds."
+              sleep 15
+            done
+          }
           release="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-          scp "${opts[@]}" -P "$SSH_PORT" site.tar.gz "$target:bookhive-$release.tar.gz"
-          ssh "${opts[@]}" -p "$SSH_PORT" "$target" bash -se -- "$release" <<'REMOTE'
+          connect scp "${opts[@]}" -P "$SSH_PORT" site.tar.gz "$target:bookhive-$release.tar.gz"
+          connect ssh "${opts[@]}" -p "$SSH_PORT" "$target" bash -se -- "$release" <<'REMOTE'
           set -euo pipefail
           root="$HOME/domains/bookhive.mossbyteagency.com"
           archive="$HOME/bookhive-$1.tar.gz"
@@ -236,11 +252,11 @@ jobs:
           # Check a fresh upload through LiteSpeed, independently of Laravel's /up route.
           probe="deploy-check-$release.txt"
           uploads="domains/bookhive.mossbyteagency.com/shared/storage/app/public"
-          remote=(ssh "${opts[@]}" -p "$SSH_PORT" "$target")
+          remote=(connect ssh "${opts[@]}" -p "$SSH_PORT" "$target")
           "${remote[@]}" "set -Ce; cd '$uploads'; printf '%s' '$release' > '$probe'; chmod 644 '$probe'"
           cleanup() {
             "${remote[@]}" "rm -f '$uploads/$probe'" || echo "::warning::Could not remove $probe"
-            rm -f "$key" "$hosts"
+            rm -f "$key" "$hosts" "$connected"
           }
           trap cleanup EXIT
           check=(curl --fail --silent --show-error --retry 3 --max-time 20 --resolve bookhive.mossbyteagency.com:443:145.223.77.5)
